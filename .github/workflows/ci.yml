@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-archguard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - name: Test root module (CGO_ENABLED=0 and -race)
+        run: |
+          CGO_ENABLED=0 go test -v ./...
+          go test -race ./...
+
+      - name: Test all plugin submodules (CGO_ENABLED=0 and -race)
+        run: |
+          for dir in plugins/*; do
+            if [ -f "$dir/go.mod" ]; then
+              echo "=== Testing $dir ==="
+              (cd "$dir" && CGO_ENABLED=0 go test ./... && go test -race ./...)
+            fi
+          done
+
+      - name: Run archguard (architecture + desensitization gate)
+        run: go run ./cmd/archguard -root .
