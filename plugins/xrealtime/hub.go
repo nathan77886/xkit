@@ -48,6 +48,16 @@ func (w *WebSocketTransport) ReadFrame() (Frame, error) {
 }
 
 func (w *WebSocketTransport) WriteFrame(f Frame) error {
+	if f.prepared != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.conn.WritePreparedMessage(f.prepared)
+	}
+	if len(f.RawWire) > 0 {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.conn.WriteMessage(websocket.TextMessage, f.RawWire)
+	}
 	raw, err := json.Marshal(f)
 	if err != nil {
 		return err
