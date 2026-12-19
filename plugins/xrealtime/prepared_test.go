@@ -35,9 +35,17 @@ func TestRawAndPreparedFrameMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("json.Marshal: %v", err)
 	}
-	if strings.Contains(string(marshaled), "price") {
-		t.Fatalf("RawWire leaked into json.Marshal output: %s", string(marshaled))
+	const wantJSON = `{"op":"tick","seq":10}`
+	if string(marshaled) != wantJSON {
+		t.Fatalf("json.Marshal(rawFrame) = %s, want %s", string(marshaled), wantJSON)
 	}
+
+	// Mutating the caller's slice must not affect the stored RawWire copy.
+	wire[0] = 'X'
+	if rawFrame.RawWire[0] != '{' {
+		t.Fatalf("NewRawFrame aliased caller buffer")
+	}
+	wire[0] = '{'
 
 	prepFrame, err := xrealtime.NewPreparedFrame("tick", 11, wire)
 	if err != nil {
@@ -110,6 +118,9 @@ func TestWebSocketBroadcastRawAndPreparedFrames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPreparedFrame: %v", err)
 	}
+	// Clear RawWire on prepFrame to prove WriteFrame uses WritePreparedMessage
+	// rather than falling back to RawWire or json.Marshal.
+	prepFrame.RawWire = nil
 
 	// Broadcast both frames concurrently with readers to exercise -race.
 	hub.BroadcastGroup("feed-1", rawFrame)
