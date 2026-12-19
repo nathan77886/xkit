@@ -30,6 +30,12 @@ type Store interface {
 	MarkFailed(ctx context.Context, id string, nextRetryAt time.Time, lastErr string, dead bool) error
 }
 
+// DeadLetterStore is an optional extension of Store supporting dead-letter replay.
+type DeadLetterStore interface {
+	Store
+	RequeueDead(ctx context.Context, ids []string, now time.Time) (int, error)
+}
+
 // LeaseAcquirer runs fn while holding a distributed single-active lease.
 type LeaseAcquirer interface {
 	WithLease(ctx context.Context, key string, ttl time.Duration, fn func(leaseCtx context.Context) error) error
@@ -45,10 +51,11 @@ type Config struct {
 	LeaseTTL      time.Duration
 	PollInterval  time.Duration
 	BatchSize     int
-	MaxAttempts   int
-	BaseBackoff   time.Duration
-	MaxBackoff    time.Duration
-	Logger        *slog.Logger
+	MaxAttempts  int
+	BaseBackoff  time.Duration
+	MaxBackoff   time.Duration
+	IsPermanent  ErrorClassifier
+	Logger       *slog.Logger
 }
 
 // Relay polls pending outbox records and publishes them to mq.Queue using xasync.Runner.
@@ -183,6 +190,10 @@ func (r *Relay) DispatchOnce(ctx context.Context) (int, error) {
 			mq.WithHeaders(rec.Headers),
 		)
 		if err != nil {
+			if r.isPermanent(err) {
+				_ = r.cfg.Store.MarkFailed(ctx, rec.ID, now, err.Error(), true)
+				continue
+			}
 			attempts := rec.Attempts + 1
 			dead := attempts >= r.cfg.MaxAttempts
 			delay := r.backoff(attempts)
@@ -194,6 +205,26 @@ func (r *Relay) DispatchOnce(ctx context.Context) (int, error) {
 		}
 	}
 	return published, nil
+}
+
+// RequeueDead resets dead-lettered records for retry when the configured Store
+// implements DeadLetterStore. Returns ErrDeadLetterUnsupported otherwise.
+func (r *Relay) RequeueDead(ctx context.Context, ids ...string) (int, error) {
+	dlStore, ok := r.cfg.Store.(DeadLetterStore)
+	if !ok {
+		return 0, ErrDeadLetterUnsupported
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	return dlStore.RequeueDead(ctx, ids, time.Now().UTC())
+}
+
+func (r *Relay) isPermanent(err error) bool {
+	if IsPermanent(err) {
+		return true
+	}
+	return r.cfg.IsPermanent != nil && r.cfg.IsPermanent(err)
 }
 
 func (r *Relay) backoff(attempt int) time.Duration {
