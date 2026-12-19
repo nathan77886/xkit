@@ -33,7 +33,7 @@ Lightweight, AI-native Go micro-kernel and modular plugin toolkit.
 | `plugins/xkv` | Mandatory `{namespace}:{env}:` prefix + positive TTL, `WithLock` (independent release budget), `WithLease`, `NonceStore`, Cache-Aside `GetOrLoad`, `CachedDocStore`, `kvtest` |
 | `plugins/xnats` | Core NATS `Broadcast`, JetStream bounded-`MaxDeliver` `Queue`, deterministic `SubjectForKey`, generic `natsrpc` & `DrainGroup` |
 | `plugins/xoutbox` | DB-agnostic transactional outbox `Store`, single-active `Relay` worker with exponential backoff, permanent error short-circuit (`Permanent`, `IsPermanentHTTPStatus`), and optional `DeadLetterStore` replay (`RequeueDead`) |
-| `plugins/xrealtime` | Lightweight realtime `Hub` + `Session` (backpressure eviction, epoch kick, 3-phase reconnect barrier, zero-copy `NewRawFrame` / `NewPreparedFrame` fan-out), generic `Router`, single-active `Actor`, pure `StateEngine`, `GenerationTimer`, `BoundarySink` |
+| `plugins/xrealtime` | Lightweight realtime `Hub` + `Session` (backpressure eviction, epoch kick, 3-phase reconnect barrier, marshal-free `NewRawFrame` & zero-copy `NewPreparedFrame` fan-out), generic `Router`, single-active `Actor`, pure `StateEngine`, `GenerationTimer`, `BoundarySink` |
 | `plugins/xhttp` | Pure `net/http` generic `Registry` with Go-struct OpenAPI 3.0.3 YAML/JSON export, fail-closed `GuardChain`, `xadmin` (HS256 JWT, RBAC, RFC 6238 TOTP, async batch audit writer) |
 | `plugins/xtg` | Constant-time Mini App `initData` & webhook secret verification, 64-byte budget `CallbackCodec` + `ValidateRoutes`, `EditInPlace`, hot-reloadable `BotPool` |
 | `plugins/xoss` | S3 / Cloudflare R2 / MinIO object storage wrapper (`Put`, `Get`, `Delete`, `PresignPut`, `PresignGet`) |

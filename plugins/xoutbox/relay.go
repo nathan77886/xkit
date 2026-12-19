@@ -64,8 +64,9 @@ type Relay struct {
 	cfg    Config
 	runner *xasync.Runner
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	mu         sync.Mutex
+	dispatchMu sync.Mutex
+	cancel     context.CancelFunc
 }
 
 // NewRelay constructs a validated outbox Relay.
@@ -175,6 +176,9 @@ func (r *Relay) pollUntilDone(ctx context.Context) {
 
 // DispatchOnce fetches one batch of pending outbox records and publishes them.
 func (r *Relay) DispatchOnce(ctx context.Context) (int, error) {
+	r.dispatchMu.Lock()
+	defer r.dispatchMu.Unlock()
+
 	now := time.Now().UTC()
 	recs, err := r.cfg.Store.FetchPending(ctx, now, r.cfg.BatchSize)
 	if err != nil {
@@ -191,7 +195,9 @@ func (r *Relay) DispatchOnce(ctx context.Context) (int, error) {
 		)
 		if err != nil {
 			if r.isPermanent(err) {
-				_ = r.cfg.Store.MarkFailed(ctx, rec.ID, now, err.Error(), true)
+				if mErr := r.cfg.Store.MarkFailed(ctx, rec.ID, now, err.Error(), true); mErr != nil {
+					return published, mErr
+				}
 				continue
 			}
 			attempts := rec.Attempts + 1
@@ -217,6 +223,8 @@ func (r *Relay) RequeueDead(ctx context.Context, ids ...string) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
+	r.dispatchMu.Lock()
+	defer r.dispatchMu.Unlock()
 	return dlStore.RequeueDead(ctx, ids, time.Now().UTC())
 }
 

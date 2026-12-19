@@ -27,7 +27,7 @@ This guide governs AI agents and contributors working in `xkit` or downstream Go
 ## HTTP, Realtime & Messaging Idioms
 
 - **HTTP (`plugins/xhttp`)**: Register routes with `xhttp.Register[Req, Resp]` on standard `net/http` so OpenAPI 3.0.3 stays generated from Go structs. Always return `xresp` with explicit `"code":0` on success. Keep `GuardChain` fail-closed.
-- **Realtime (`plugins/xrealtime`)**: Keep `StateEngine` pure in-memory with zero I/O; use `Actor` + `GenerationTimer` + 3-phase `SubscribePending -> BuildSnapshot -> Activate` reconnect barrier; evict slow consumers immediately; use `NewRawFrame` / `NewPreparedFrame` for zero-copy high-frequency WebSocket fan-out.
+- **Realtime (`plugins/xrealtime`)**: Keep `StateEngine` pure in-memory with zero I/O; use `Actor` + `GenerationTimer` + 3-phase `SubscribePending -> BuildSnapshot -> Activate` reconnect barrier; evict slow consumers immediately; use `NewRawFrame` (marshal-free) / `NewPreparedFrame` (zero-copy) for high-frequency WebSocket fan-out.
 - **Messaging & Outbox (`plugins/xnats`, `plugins/xoutbox`)**: Always configure `mq.WithMaxDeliver(n)` (`n > 0`) on JetStream queues. Classify non-retryable outbox errors via `xoutbox.Permanent` / `xoutbox.IsPermanentHTTPStatus` (and optional `Config.IsPermanent`) to dead-letter immediately, and replay via `Relay.RequeueDead` when backed by `DeadLetterStore`.
 
 ## Verification Checklist Before Pushing
