@@ -129,7 +129,6 @@ func scanDBPatterns(raw []byte, add func(line int, msg string)) {
 		{needle: "for " + "update", label: "FOR UPDATE row lock is forbidden"},
 		{needle: "skip " + "locked", label: "SKIP LOCKED is forbidden"},
 		{needle: "pg_advisory" + "_lock", label: "pg_advisory_lock is forbidden"},
-		{needle: `gorm:"default:`, label: "gorm default: tag is forbidden"},
 		{needle: "foreign " + "key", label: "physical FOREIGN KEY is forbidden"},
 	}
 
