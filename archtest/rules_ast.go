@@ -85,8 +85,7 @@ func checkTxParams(fset *token.FileSet, params *ast.FieldList, add func(string, 
 }
 
 func isTxParamName(name string) bool {
-	lower := strings.ToLower(name)
-	return lower == "tx" || strings.HasPrefix(lower, "tx_") || strings.HasPrefix(name, "tx")
+	return strings.HasPrefix(strings.ToLower(name), "tx")
 }
 
 func isGormDBType(expr ast.Expr) bool {
@@ -177,6 +176,10 @@ func checkStatementsAndCalls(fset *token.FileSet, file *ast.File, relPath string
 			if !allowBareGo {
 				add("NoBareGo", fset.Position(node.Pos()).Line, "bare go statement is forbidden; use xasync.Runner")
 			}
+		case *ast.FuncLit:
+			if !allowBareTx && node.Type != nil && node.Type.Params != nil {
+				checkTxParams(fset, node.Type.Params, add)
+			}
 		case *ast.StructType:
 			if !allowDBSave {
 				checkStructGormTags(fset, node, add)
@@ -224,8 +227,8 @@ func checkStructGormTags(fset *token.FileSet, st *ast.StructType, add func(strin
 			continue
 		}
 		for _, part := range strings.Split(gormTag, ";") {
-			directive := strings.ToLower(strings.TrimSpace(part))
-			if directive == "default" || strings.HasPrefix(directive, "default:") {
+			key, _, _ := strings.Cut(part, ":")
+			if strings.EqualFold(strings.TrimSpace(key), "default") {
 				add("NoDBLocksOrSave", fset.Position(field.Tag.Pos()).Line, "gorm default: tag is forbidden")
 				break
 			}
@@ -243,9 +246,7 @@ func isLikelyGormReceiver(expr ast.Expr) bool {
 		return lower == "db" || lower == "tx" || strings.HasSuffix(lower, "db")
 	case *ast.CallExpr:
 		if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
-			switch sel.Sel.Name {
-			case "DB", "WithContext", "Model", "Where", "Table", "Session",
-				"Clauses", "Debug", "Unscoped", "Omit", "Select", "Preload", "Joins", "Scopes":
+			if sel.Sel.Name == "DB" {
 				return true
 			}
 			return isLikelyGormReceiver(sel.X)
