@@ -8,6 +8,7 @@ import (
 )
 
 // ImportRule forbids files under FromPrefix from importing any package matching ForbidPrefix.
+// An empty, ".", or "*" FromPrefix applies repository-wide.
 type ImportRule struct {
 	FromPrefix   string `json:"from_prefix"`
 	ForbidPrefix string `json:"forbid_prefix"`

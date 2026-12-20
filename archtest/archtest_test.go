@@ -62,6 +62,11 @@ func TestGormDefaultTagASTCheck(t *testing.T) {
 			wantHits: 1,
 		},
 		{
+			name:     "spaced default directive before colon",
+			fieldTag: "`gorm:\"column:status;default :1\"`",
+			wantHits: 1,
+		},
+		{
 			name:     "bare default directive without value",
 			fieldTag: "`gorm:\"column:flag;default\"`",
 			wantHits: 1,
@@ -207,6 +212,11 @@ func TestGormSaveReceiverDetection(t *testing.T) {
 			body:     "s.config.Save()",
 			wantHits: 0,
 		},
+		{
+			name:     "non-db fluent WithContext.Save is allowed",
+			body:     "cfg.WithContext(ctx).Save()",
+			wantHits: 0,
+		},
 	}
 
 	for _, tc := range tests {
@@ -240,6 +250,16 @@ func TestTxParamDetection(t *testing.T) {
 		{
 			name:     "tx_conn underscore prefix parameter",
 			sig:      "func qux(tx_conn *gorm.DB) {}",
+			wantHits: 1,
+		},
+		{
+			name:     "mixed-case TxDB prefix parameter",
+			sig:      "func mixed(TxDB *gorm.DB) {}",
+			wantHits: 1,
+		},
+		{
+			name:     "function literal with tx parameter",
+			sig:      "var cb = func(tx *gorm.DB) {}",
 			wantHits: 1,
 		},
 		{
