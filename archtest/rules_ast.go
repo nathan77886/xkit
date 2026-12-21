@@ -8,11 +8,11 @@ import (
 	"strings"
 )
 
-func checkASTFile(fset *token.FileSet, file *ast.File, relPath string, cfg Config, add func(rule string, line int, msg string)) {
+func checkASTFile(fset *token.FileSet, file *ast.File, relPath string, cfg Config, pkg *savePackage, add func(rule string, line int, msg string)) {
 	checkImports(fset, file, relPath, cfg, add)
 	checkFuncsAndSize(fset, file, relPath, cfg, add)
 	checkPackageMutableMaps(fset, file, relPath, cfg, add)
-	checkStatementsAndCalls(fset, file, relPath, cfg, add)
+	checkStatementsAndCalls(fset, file, relPath, cfg, pkg, add)
 }
 
 func checkImports(fset *token.FileSet, file *ast.File, relPath string, cfg Config, add func(string, int, string)) {
@@ -165,7 +165,7 @@ func isMapOrSyncMapExpr(expr ast.Expr) bool {
 	return false
 }
 
-func checkStatementsAndCalls(fset *token.FileSet, file *ast.File, relPath string, cfg Config, add func(string, int, string)) {
+func checkStatementsAndCalls(fset *token.FileSet, file *ast.File, relPath string, cfg Config, pkg *savePackage, add func(string, int, string)) {
 	allowBareGo := isAllowed(relPath, cfg.AllowBareGo)
 	allowBareTx := isAllowed(relPath, cfg.AllowBareTx)
 	allowDBSave := isAllowed(relPath, cfg.AllowDBLocksOrSave)
@@ -201,7 +201,7 @@ func checkStatementsAndCalls(fset *token.FileSet, file *ast.File, relPath string
 				}
 			}
 			if !allowDBSave && sel.Sel.Name == "Save" {
-				if isLikelyGormReceiver(sel.X) {
+				if pkg.isGormReceiver(fset, sel.X) {
 					add("NoDBLocksOrSave", line, "GORM .Save() is forbidden; use conditional atomic updates")
 				}
 			}
@@ -234,25 +234,4 @@ func checkStructGormTags(fset *token.FileSet, st *ast.StructType, add func(strin
 			}
 		}
 	}
-}
-
-func isLikelyGormReceiver(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.Ident:
-		lower := strings.ToLower(e.Name)
-		return lower == "db" || lower == "tx" || strings.HasSuffix(lower, "db")
-	case *ast.SelectorExpr:
-		lower := strings.ToLower(e.Sel.Name)
-		return lower == "db" || lower == "tx" || strings.HasSuffix(lower, "db")
-	case *ast.CallExpr:
-		if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
-			if sel.Sel.Name == "DB" {
-				return true
-			}
-			return isLikelyGormReceiver(sel.X)
-		}
-	case *ast.ParenExpr:
-		return isLikelyGormReceiver(e.X)
-	}
-	return false
 }

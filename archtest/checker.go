@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -36,7 +37,9 @@ func Run(cfg Config) ([]Violation, error) {
 		}
 	}
 
-	var violations []Violation
+	// Keep sibling declarations together without retaining the entire tree's AST.
+	var dirs []string
+	paths := make(map[string][]string)
 	err = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -48,42 +51,69 @@ func Run(cfg Config) ([]Violation, error) {
 			return nil
 		}
 
+		dir := filepath.Dir(path)
+		if _, ok := paths[dir]; !ok {
+			dirs = append(dirs, dir)
+		}
+		paths[dir] = append(paths[dir], path)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var violations []Violation
+	for _, dir := range dirs {
+		found, err := checkDir(absRoot, paths[dir], lowerTokens, cfg)
+		if err != nil {
+			return nil, err
+		}
+		violations = append(violations, found...)
+	}
+	if cfg.BaselinePath != "" {
+		b, err := LoadBaseline(cfg.BaselinePath)
+		if err != nil {
+			return nil, fmt.Errorf("archtest: load baseline %q: %w", cfg.BaselinePath, err)
+		}
+		violations = FilterWithBaseline(violations, b)
+	}
+	return violations, nil
+}
+
+func checkDir(absRoot string, paths, lowerTokens []string, cfg Config) ([]Violation, error) {
+	var violations []Violation
+	addFor := func(rel string) func(string, int, string) {
+		return func(rule string, line int, msg string) {
+			violations = append(violations, Violation{Rule: rule, File: rel, Line: line, Message: msg})
+		}
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	packages := make(map[string]*savePackage)
+	for _, path := range paths {
 		rel, err := filepath.Rel(absRoot, path)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rel = filepath.ToSlash(rel)
 
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		isGo := strings.HasSuffix(rel, ".go")
 		isTest := strings.HasSuffix(rel, "_test.go")
+		add := addFor(rel)
 
 		if len(lowerTokens) > 0 && (isGo || (cfg.ScanNonGoForTokens && isTextFile(rel, raw))) {
 			scanForbiddenTokens(rel, raw, lowerTokens, func(line int, msg string) {
-				violations = append(violations, Violation{
-					Rule:    "ForbiddenTokens",
-					File:    rel,
-					Line:    line,
-					Message: msg,
-				})
+				add("ForbiddenTokens", line, msg)
 			})
 		}
 
 		if !isGo || isTest {
-			return nil
-		}
-
-		add := func(rule string, line int, msg string) {
-			violations = append(violations, Violation{
-				Rule:    rule,
-				File:    rel,
-				Line:    line,
-				Message: msg,
-			})
+			continue
 		}
 
 		if cfg.MaxFileLines > 0 {
@@ -99,24 +129,21 @@ func Run(cfg Config) ([]Violation, error) {
 			})
 		}
 
-		fset := token.NewFileSet()
-		astFile, err := parser.ParseFile(fset, path, raw, parser.ParseComments)
+		astFile, err := parser.ParseFile(fset, rel, raw, parser.ParseComments|parser.SkipObjectResolution)
 		if err != nil {
-			return fmt.Errorf("archtest: parse %s: %w", rel, err)
+			return nil, fmt.Errorf("archtest: parse %s: %w", rel, err)
 		}
-		checkASTFile(fset, astFile, rel, cfg, add)
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		name := astFile.Name.Name
+		if packages[name] == nil {
+			packages[name] = &savePackage{}
+		}
+		pkg := packages[name]
+		pkg.files = append(pkg.files, astFile)
+		files = append(files, astFile)
 	}
-
-	if cfg.BaselinePath != "" {
-		b, err := LoadBaseline(cfg.BaselinePath)
-		if err != nil {
-			return nil, fmt.Errorf("archtest: load baseline %q: %w", cfg.BaselinePath, err)
-		}
-		violations = FilterWithBaseline(violations, b)
+	for _, file := range files {
+		rel := fset.PositionFor(file.Pos(), false).Filename
+		checkASTFile(fset, file, rel, cfg, packages[file.Name.Name], addFor(rel))
 	}
 	return violations, nil
 }
