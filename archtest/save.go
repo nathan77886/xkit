@@ -1,18 +1,50 @@
 package archtest
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
 	"strings"
 )
 
-// Only bind names in packages that call Save. Partial type information lets us
-// follow shadowing and select the right field across files without loading imports.
+// Bind local names lazily for packages with Save calls. No dependency loading,
+// module downloads or successful build are required to inspect source trees.
 type savePackage struct {
 	files    []*ast.File
 	info     *types.Info
-	declared map[types.Object]ast.Expr
+	explicit map[types.Object]bool
+}
+
+func isGormPath(path string) bool {
+	return path == "gorm.io/gorm" || path == "github.com/jinzhu/gorm"
+}
+
+// Model just DB and its Save method. go/types handles aliases, shadowing and
+// method promotion. Fluent methods remain opaque and are traced back by syntax.
+type saveImports map[string]*types.Package
+
+func (imports saveImports) Import(path string) (*types.Package, error) {
+	if !isGormPath(path) {
+		return nil, fmt.Errorf("external package %q not loaded", path)
+	}
+	if pkg := imports[path]; pkg != nil {
+		return pkg, nil
+	}
+
+	pkg := types.NewPackage(path, "gorm")
+	obj := types.NewTypeName(token.NoPos, pkg, "DB", nil)
+	db := types.NewNamed(obj, types.NewStruct(nil, nil), nil)
+	pkg.Scope().Insert(obj)
+	handle := types.NewPointer(db)
+	recv := types.NewVar(token.NoPos, pkg, "db", handle)
+	arg := types.NewVar(token.NoPos, pkg, "value", types.Universe.Lookup("any").Type())
+	ret := types.NewVar(token.NoPos, pkg, "", handle)
+	sig := types.NewSignatureType(recv, nil, nil, types.NewTuple(arg), types.NewTuple(ret), false)
+	db.AddMethod(types.NewFunc(token.NoPos, pkg, "Save", sig))
+	pkg.MarkComplete()
+	imports[path] = pkg
+	return pkg, nil
 }
 
 func (pkg *savePackage) bind(fset *token.FileSet) {
@@ -21,36 +53,31 @@ func (pkg *savePackage) bind(fset *token.FileSet) {
 		Uses:  make(map[*ast.Ident]types.Object),
 		Types: make(map[ast.Expr]types.TypeAndValue),
 	}
-	// A source tree may contain snippets with unresolved dependencies. We
-	// only need local bindings, so keep collecting them after type errors.
-	cfg := types.Config{Error: func(error) {}}
+	// Missing imports and unrelated type errors must not stop name resolution.
+	cfg := types.Config{Importer: make(saveImports), Error: func(error) {}}
 	cfg.Check(pkg.files[0].Name.Name, fset, pkg.files, pkg.info)
-	pkg.declared = make(map[types.Object]ast.Expr)
+
+	// A declared external field (for example *sql.DB) can have invalid type
+	// information. Do not classify it as GORM based only on its name.
+	pkg.explicit = make(map[types.Object]bool)
 	for _, file := range pkg.files {
 		ast.Inspect(file, func(n ast.Node) bool {
+			var names []*ast.Ident
 			switch node := n.(type) {
 			case *ast.Field:
-				pkg.record(node.Names, node.Type)
+				names = node.Names
 			case *ast.ValueSpec:
-				pkg.record(node.Names, node.Type)
-			case *ast.TypeSpec:
-				if node.Assign.IsValid() {
-					pkg.record([]*ast.Ident{node.Name}, node.Type)
+				if node.Type != nil {
+					names = node.Names
+				}
+			}
+			for _, id := range names {
+				if obj := pkg.info.Defs[id]; obj != nil {
+					pkg.explicit[obj] = true
 				}
 			}
 			return true
 		})
-	}
-}
-
-func (pkg *savePackage) record(names []*ast.Ident, typ ast.Expr) {
-	if typ == nil {
-		return
-	}
-	for _, name := range names {
-		if obj := pkg.info.Defs[name]; obj != nil {
-			pkg.declared[obj] = typ
-		}
 	}
 }
 
@@ -59,13 +86,23 @@ func (pkg *savePackage) isGormReceiver(fset *token.FileSet, expr ast.Expr) bool 
 		pkg.bind(fset)
 	}
 	for {
-		switch e := ast.Unparen(expr).(type) {
+		expr = ast.Unparen(expr)
+		if t := pkg.info.TypeOf(expr); t != nil && t != types.Typ[types.Invalid] {
+			method, _, _ := types.LookupFieldOrMethod(t, true, nil, "Save")
+			if method != nil {
+				return method.Pkg() != nil && isGormPath(method.Pkg().Path())
+			}
+			if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
+				t = ptr.Elem()
+			}
+			if _, known := types.Unalias(t).(*types.Named); known {
+				return false
+			}
+		}
+		switch e := expr.(type) {
 		case *ast.StarExpr:
 			expr = e.X
 		case *ast.CallExpr:
-			if isLocalType(pkg.info.TypeOf(e)) {
-				return false
-			}
 			sel, ok := ast.Unparen(e.Fun).(*ast.SelectorExpr)
 			if !ok {
 				return false
@@ -75,61 +112,19 @@ func (pkg *savePackage) isGormReceiver(fset *token.FileSet, expr ast.Expr) bool 
 			}
 			expr = sel.X
 		case *ast.Ident:
-			return pkg.isHandle(e)
+			return pkg.unresolvedDB(e)
 		case *ast.SelectorExpr:
-			return pkg.isHandle(e.Sel)
+			return pkg.unresolvedDB(e.Sel)
 		default:
 			return false
 		}
 	}
 }
 
-// Only locally defined types resolve without an importer. A pointer to an
-// unresolved type still needs the declaration or the fallback check.
-func isLocalType(t types.Type) bool {
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
+func (pkg *savePackage) unresolvedDB(id *ast.Ident) bool {
+	if pkg.explicit[pkg.info.Uses[id]] {
+		return false
 	}
-	_, ok := t.(*types.Named)
-	return ok
-}
-
-func (pkg *savePackage) isHandle(id *ast.Ident) bool {
-	obj := pkg.info.Uses[id]
-	typ := pkg.declared[obj]
-	if typ == nil {
-		if obj != nil && isLocalType(obj.Type()) {
-			return false
-		}
-		// Preserve the naming convention for incomplete source.
-		lower := strings.ToLower(id.Name)
-		return lower == "tx" || strings.HasSuffix(lower, "db")
-	}
-	// Bound the walk even for invalid, cyclic aliases.
-	for aliases := 0; aliases <= len(pkg.declared); {
-		switch t := ast.Unparen(typ).(type) {
-		case *ast.StarExpr:
-			typ = t.X
-		case *ast.Ident:
-			aliases++
-			typ = pkg.declared[pkg.info.Uses[t]]
-			if typ == nil {
-				return false
-			}
-		case *ast.SelectorExpr:
-			qualifier, ok := t.X.(*ast.Ident)
-			if !ok || t.Sel.Name != "DB" {
-				return false
-			}
-			name, ok := pkg.info.Uses[qualifier].(*types.PkgName)
-			if !ok {
-				return qualifier.Name == "gorm"
-			}
-			path := name.Imported().Path()
-			return path == "gorm.io/gorm" || path == "github.com/jinzhu/gorm"
-		default:
-			return false
-		}
-	}
-	return false
+	lower := strings.ToLower(id.Name)
+	return lower == "tx" || strings.HasSuffix(lower, "db")
 }

@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -88,7 +90,11 @@ func checkDir(absRoot string, paths, lowerTokens []string, cfg Config) ([]Violat
 		}
 	}
 	fset := token.NewFileSet()
-	var files []*ast.File
+	type sourceFile struct {
+		file *ast.File
+		pkg  *savePackage
+	}
+	var files []sourceFile
 	packages := make(map[string]*savePackage)
 	for _, path := range paths {
 		rel, err := filepath.Rel(absRoot, path)
@@ -133,17 +139,30 @@ func checkDir(absRoot string, paths, lowerTokens []string, cfg Config) ([]Violat
 		if err != nil {
 			return nil, fmt.Errorf("archtest: parse %s: %w", rel, err)
 		}
+		// Keep scanning excluded files, but isolate their declarations so
+		// mutually exclusive implementations cannot shadow the active one.
+		ctx := build.Default
+		ctx.OpenFile = func(string) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(raw)), nil
+		}
+		active, err := ctx.MatchFile(filepath.Dir(path), filepath.Base(path))
+		if err != nil {
+			return nil, fmt.Errorf("archtest: build constraints %s: %w", rel, err)
+		}
 		name := astFile.Name.Name
+		if !active {
+			name = rel
+		}
 		if packages[name] == nil {
 			packages[name] = &savePackage{}
 		}
 		pkg := packages[name]
 		pkg.files = append(pkg.files, astFile)
-		files = append(files, astFile)
+		files = append(files, sourceFile{astFile, pkg})
 	}
-	for _, file := range files {
-		rel := fset.PositionFor(file.Pos(), false).Filename
-		checkASTFile(fset, file, rel, cfg, packages[file.Name.Name], addFor(rel))
+	for _, src := range files {
+		rel := fset.PositionFor(src.file.Pos(), false).Filename
+		checkASTFile(fset, src.file, rel, cfg, src.pkg, addFor(rel))
 	}
 	return violations, nil
 }
