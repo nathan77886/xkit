@@ -12,7 +12,7 @@ if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   exit 1
 fi
 
-PLUGINS=(xgorm xkv xnats xoutbox xrealtime xhttp xtg xoss)
+PLUGINS=(xgorm xkv xnats xoutbox xrealtime xhttp xtg xoss xmcp)
 
 echo "Tagging root module: ${VERSION}"
 git tag -a "${VERSION}" -m "Release ${VERSION}"

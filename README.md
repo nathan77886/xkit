@@ -37,6 +37,7 @@ Lightweight, AI-native Go micro-kernel and modular plugin toolkit.
 | `plugins/xhttp` | Pure `net/http` generic `Registry` with Go-struct OpenAPI 3.0.3 YAML/JSON export, fail-closed `GuardChain`, `xadmin` (HS256 JWT, RBAC, RFC 6238 TOTP, async batch audit writer) |
 | `plugins/xtg` | Constant-time Mini App `initData` & webhook secret verification, 64-byte budget `CallbackCodec` + `ValidateRoutes`, `EditInPlace`, hot-reloadable `BotPool` |
 | `plugins/xoss` | S3 / Cloudflare R2 / MinIO object storage wrapper (`Put`, `Get`, `Delete`, `PresignPut`, `PresignGet`) |
+| `plugins/xmcp` | Zero-dependency stateless MCP Streamable HTTP (`net/http`) server with trusted-proxy IP allowlist, SHA-256 API token auth, lease-owned rate/concurrency limiter, read-only SQL guard & fenced `*sql.DB` tools, automatic sensitive-column redaction, and structured audit sinks |
 
 ## Quickstart
 

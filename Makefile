@@ -1,4 +1,4 @@
-PLUGINS := xgorm xkv xnats xoutbox xrealtime xhttp xtg xoss
+PLUGINS := xgorm xkv xnats xoutbox xrealtime xhttp xtg xoss xmcp
 
 .PHONY: all check test test-cgo0 test-race archguard tidy
 
