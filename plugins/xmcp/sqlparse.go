@@ -5,24 +5,47 @@ import (
 	"strings"
 )
 
-type sqlTableParser struct {
-	tokens  []SQLToken
-	policy  SQLPolicy
-	scopes  []map[string]struct{}
-	refs    []TableRef
-	allCTEs map[string]struct{}
+type tableBinding struct {
+	ref   TableRef
+	alias string
 }
 
-func parseQueryTables(tokens []SQLToken, policy SQLPolicy) ([]TableRef, []string, error) {
+type parsedQueryMeta struct {
+	refs           []TableRef
+	bindings       []tableBinding
+	derivedAliases []string
+	declTokens     map[int]struct{}
+	cteNames       []string
+}
+
+type sqlTableParser struct {
+	tokens         []SQLToken
+	policy         SQLPolicy
+	scopes         []map[string]struct{}
+	refs           []TableRef
+	bindings       []tableBinding
+	derivedAliases []string
+	declTokens     map[int]struct{}
+	allCTEs        map[string]struct{}
+}
+
+func parseQueryTables(tokens []SQLToken, policy SQLPolicy) (parsedQueryMeta, error) {
 	p := &sqlTableParser{
-		tokens:  tokens,
-		policy:  policy,
-		allCTEs: make(map[string]struct{}),
+		tokens:     tokens,
+		policy:     policy,
+		declTokens: make(map[int]struct{}),
+		allCTEs:    make(map[string]struct{}),
 	}
 	if err := p.parseStatement(0, len(tokens)); err != nil {
-		return nil, nil, err
+		return parsedQueryMeta{}, err
 	}
-	return p.refs, sortedKeys(p.allCTEs), nil
+	return parsedQueryMeta{
+		refs:           p.refs,
+		bindings:       p.bindings,
+		derivedAliases: p.derivedAliases,
+		declTokens:     p.declTokens,
+		cteNames:       sortedKeys(p.allCTEs),
+	}, nil
 }
 
 func (p *sqlTableParser) pushScope() {
@@ -126,6 +149,7 @@ func (p *sqlTableParser) parseWithClause(start, end int) (int, error) {
 			return 0, fmt.Errorf("%w: malformed WITH clause", ErrSQLUnsupportedSyntax)
 		}
 		cteName := strings.ToLower(p.tokens[i].Val)
+		p.declTokens[i] = struct{}{}
 		cteRef := makeTableRef("", cteName)
 		if isBuiltinBlockedTable(cteRef, effSchema) || isTableBlocked(cteRef, effSchema, p.policy) {
 			return 0, fmt.Errorf("%w: CTE alias %q conflicts with blocked table", ErrSQLTableDenied, cteName)
@@ -196,7 +220,7 @@ func (p *sqlTableParser) parseTableStmt(start, end int) (int, error) {
 	if !ok {
 		return 0, fmt.Errorf("%w: expected table name after TABLE", ErrSQLUnsupportedSyntax)
 	}
-	if err := p.recordTableParts(parts); err != nil {
+	if err := p.recordTableParts(parts, i, next); err != nil {
 		return 0, err
 	}
 	return next, nil
@@ -274,19 +298,24 @@ func (p *sqlTableParser) parseTablePrimary(start, end int) (int, error) {
 			}
 		}
 		i = closeIdx + 1
-		i, err := p.consumePostTableModifiers(i, end)
+		i, alias, err := p.consumePostTableModifiers(i, end)
 		if err != nil {
 			return 0, err
+		}
+		if alias != "" {
+			p.derivedAliases = append(p.derivedAliases, alias)
 		}
 		return i, nil
 	}
 
+	partsStart := i
 	parts, next, ok := parseIdentParts(p.tokens, i, end)
 	if !ok {
 		return 0, fmt.Errorf("%w: invalid table reference %q", ErrSQLUnsupportedSyntax, p.tokens[i].Raw)
 	}
 	i = next
 
+	recordedIdx := -1
 	if i < end && p.tokens[i].Kind == tokLParen {
 		closeIdx, ok := findMatchingRParen(p.tokens, i, end)
 		if !ok {
@@ -301,21 +330,35 @@ func (p *sqlTableParser) parseTablePrimary(start, end int) (int, error) {
 			i += 2
 		}
 	} else {
-		if err := p.recordTableParts(parts); err != nil {
+		before := len(p.bindings)
+		if err := p.recordTableParts(parts, partsStart, next); err != nil {
 			return 0, err
+		}
+		if len(p.bindings) > before {
+			recordedIdx = len(p.bindings) - 1
 		}
 	}
 
-	i, err := p.consumePostTableModifiers(i, end)
+	i, alias, err := p.consumePostTableModifiers(i, end)
 	if err != nil {
 		return 0, err
+	}
+	if alias != "" {
+		if recordedIdx >= 0 {
+			p.bindings[recordedIdx].alias = alias
+		} else {
+			p.derivedAliases = append(p.derivedAliases, alias)
+		}
 	}
 	return i, nil
 }
 
-func (p *sqlTableParser) recordTableParts(parts []string) error {
+func (p *sqlTableParser) recordTableParts(parts []string, startIdx, endIdx int) error {
 	if len(parts) > 2 {
 		return fmt.Errorf("%w: cross-catalog 3-part table reference is forbidden", ErrSQLTableDenied)
+	}
+	for k := startIdx; k < endIdx; k++ {
+		p.declTokens[k] = struct{}{}
 	}
 	var ref TableRef
 	if len(parts) == 1 {
@@ -325,6 +368,7 @@ func (p *sqlTableParser) recordTableParts(parts []string) error {
 	}
 	if ref.Schema != "" || !p.isCTEInScope(ref.Table) {
 		p.refs = append(p.refs, ref)
+		p.bindings = append(p.bindings, tableBinding{ref: ref})
 	}
 	return nil
 }
@@ -370,18 +414,25 @@ func (p *sqlTableParser) consumeJoinCondition(start, end int) (int, error) {
 	}
 }
 
-func (p *sqlTableParser) consumePostTableModifiers(start, end int) (int, error) {
+func (p *sqlTableParser) consumePostTableModifiers(start, end int) (int, string, error) {
 	i := start
+	alias := ""
 	for i < end {
 		prev := i
 		if i < end && p.tokens[i].Kind == tokWord && p.tokens[i].Upper == "TABLESAMPLE" {
 			next, err := p.consumeTableSample(i, end)
 			if err != nil {
-				return 0, err
+				return 0, "", err
 			}
 			i = next
 		}
-		i = skipAliasWithColumns(p.tokens, i, end)
+		if a, aIdx, next := parseAliasWithColumns(p.tokens, i, end); next != i {
+			if a != "" {
+				alias = a
+				p.declTokens[aIdx] = struct{}{}
+			}
+			i = next
+		}
 		if i < end && p.tokens[i].Kind == tokWord && (p.tokens[i].Upper == "USE" || p.tokens[i].Upper == "FORCE" || p.tokens[i].Upper == "IGNORE") {
 			i = skipMySQLIndexHint(p.tokens, i, end)
 		}
@@ -389,59 +440,5 @@ func (p *sqlTableParser) consumePostTableModifiers(start, end int) (int, error) 
 			break
 		}
 	}
-	return i, nil
-}
-
-func (p *sqlTableParser) consumeTableSample(start, end int) (int, error) {
-	i := start + 1 // skip TABLESAMPLE
-	if i < end && isIdentToken(p.tokens[i]) {
-		i++
-	}
-	if i < end && p.tokens[i].Kind == tokLParen {
-		closeIdx, ok := findMatchingRParen(p.tokens, i, end)
-		if !ok {
-			return 0, ErrSQLUnsupportedSyntax
-		}
-		if err := p.scanExprSubqueries(i+1, closeIdx); err != nil {
-			return 0, err
-		}
-		i = closeIdx + 1
-	}
-	if i < end && p.tokens[i].Kind == tokWord && p.tokens[i].Upper == "REPEATABLE" {
-		i++
-		if i < end && p.tokens[i].Kind == tokLParen {
-			closeIdx, ok := findMatchingRParen(p.tokens, i, end)
-			if !ok {
-				return 0, ErrSQLUnsupportedSyntax
-			}
-			if err := p.scanExprSubqueries(i+1, closeIdx); err != nil {
-				return 0, err
-			}
-			i = closeIdx + 1
-		}
-	}
-	return i, nil
-}
-
-func (p *sqlTableParser) inspectParenGroup(start, end int) error {
-	if startsSubquery(p.tokens, start, end) {
-		return p.parseStatement(start, end)
-	}
-	return p.scanExprSubqueries(start, end)
-}
-
-func (p *sqlTableParser) scanExprSubqueries(start, end int) error {
-	for i := start; i < end; i++ {
-		if p.tokens[i].Kind == tokLParen {
-			closeIdx, ok := findMatchingRParen(p.tokens, i, end)
-			if !ok {
-				return ErrSQLUnsupportedSyntax
-			}
-			if err := p.inspectParenGroup(i+1, closeIdx); err != nil {
-				return err
-			}
-			i = closeIdx
-		}
-	}
-	return nil
+	return i, alias, nil
 }

@@ -3,13 +3,11 @@ package xmcp
 import (
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // SQLDialect identifies the target SQL database engine for session fencing.
@@ -43,10 +41,13 @@ type SQLToolConfig struct {
 	LockTimeout           time.Duration
 	IdleTxTimeout         time.Duration
 	VerifySessionReadOnly *bool
-	MaxRows               int
-	MaxBytes              int
-	EnableMetadataTools   bool
-	ScopeGuard            func(ctx context.Context, p Principal, insp SQLInspection) error
+	MaxRows                            int
+	MaxBytes                           int
+	EnableMetadataTools                bool
+	Catalog                            *SchemaCatalog
+	CatalogFallbackToInformationSchema bool
+	VerifyPoolReadOnlyOnRegister       bool
+	ScopeGuard                         func(ctx context.Context, p Principal, insp SQLInspection) error
 }
 
 // SQLQueryInput is the input payload for sql_query_readonly.
@@ -74,18 +75,22 @@ type SQLQueryOutput struct {
 }
 
 type sqlRunner struct {
-	db             *sql.DB
-	dialect        SQLDialect
-	policy         SQLPolicy
-	redactor       *Redactor
-	defaultTimeout time.Duration
-	maxTimeout     time.Duration
-	lockTimeout    time.Duration
-	idleTxTimeout  time.Duration
-	verifyReadOnly bool
-	maxRows        int
-	maxBytes       int
-	scopeGuard     func(ctx context.Context, p Principal, insp SQLInspection) error
+	db              *sql.DB
+	dialect         SQLDialect
+	policy          SQLPolicy
+	catalog         *SchemaCatalog
+	catalogFallback bool
+	redactor        *Redactor
+	policyRedactor  *Redactor
+	deniedRedactor  *Redactor
+	defaultTimeout  time.Duration
+	maxTimeout      time.Duration
+	lockTimeout     time.Duration
+	idleTxTimeout   time.Duration
+	verifyReadOnly  bool
+	maxRows         int
+	maxBytes        int
+	scopeGuard      func(ctx context.Context, p Principal, insp SQLInspection) error
 }
 
 // RegisterSQLTools registers sql_query_readonly (and optionally
@@ -98,6 +103,13 @@ func RegisterSQLTools(srv *Server, cfg SQLToolConfig) error {
 		return errors.New("xmcp: SQLToolConfig.DB is required")
 	}
 	r := newSQLRunner(cfg)
+	if cfg.VerifyPoolReadOnlyOnRegister {
+		probeCtx, cancel := context.WithTimeout(context.Background(), defaultReadOnlyProbeTimeout)
+		defer cancel()
+		if err := VerifyDatabaseReadOnly(probeCtx, cfg.DB, r.dialect); err != nil {
+			return err
+		}
+	}
 
 	if err := RegisterTool(srv, ToolSpec{
 		Name:        "sql_query_readonly",
@@ -165,29 +177,44 @@ func newSQLRunner(cfg SQLToolConfig) *sqlRunner {
 	if maxBytes > hardMaxSQLBytes {
 		maxBytes = hardMaxSQLBytes
 	}
-	redactor := cfg.Redactor
-	if redactor == nil {
-		redactor = NewRedactor(RedactConfig{BlockedColumns: cfg.Policy.BlockedColumns})
-	}
 	policy := cfg.Policy
+	if cfg.Catalog != nil {
+		policy = ApplyCatalogToPolicy(policy, *cfg.Catalog)
+	}
 	policy.Dialect = dialect
 	if dialect == DialectMySQL {
 		policy.AllowBackslashEscape = true
 	}
 
+	redactor := cfg.Redactor
+	var policyRedactor *Redactor
+	if redactor == nil {
+		redactor = NewRedactor(RedactConfig{BlockedColumns: policy.BlockedColumns})
+	} else if len(policy.BlockedColumns) > 0 {
+		policyRedactor = NewRedactor(RedactConfig{BlockedColumns: policy.BlockedColumns})
+	}
+	var deniedRedactor *Redactor
+	if len(policy.DeniedColumns) > 0 {
+		deniedRedactor = NewRedactor(RedactConfig{BlockedColumns: policy.DeniedColumns})
+	}
+
 	return &sqlRunner{
-		db:             cfg.DB,
-		dialect:        dialect,
-		policy:         policy,
-		redactor:       redactor,
-		defaultTimeout: defTimeout,
-		maxTimeout:     maxTimeout,
-		lockTimeout:    lockTimeout,
-		idleTxTimeout:  idleTimeout,
-		verifyReadOnly: verifyRO,
-		maxRows:        maxRows,
-		maxBytes:       maxBytes,
-		scopeGuard:     cfg.ScopeGuard,
+		db:              cfg.DB,
+		dialect:         dialect,
+		policy:          policy,
+		catalog:         cfg.Catalog,
+		catalogFallback: cfg.CatalogFallbackToInformationSchema,
+		redactor:        redactor,
+		policyRedactor:  policyRedactor,
+		deniedRedactor:  deniedRedactor,
+		defaultTimeout:  defTimeout,
+		maxTimeout:      maxTimeout,
+		lockTimeout:     lockTimeout,
+		idleTxTimeout:   idleTimeout,
+		verifyReadOnly:  verifyRO,
+		maxRows:         maxRows,
+		maxBytes:        maxBytes,
+		scopeGuard:      cfg.ScopeGuard,
 	}
 }
 
@@ -314,6 +341,11 @@ func (r *sqlRunner) scanRows(rows *sql.Rows, tables []string, rowLimit int) (SQL
 	if err != nil {
 		return SQLQueryOutput{}, 0, err
 	}
+	for _, col := range cols {
+		if r.isColumnDenied(tables, col) {
+			return SQLQueryOutput{}, 0, newToolError(OutcomeDenySQLGuard, "column_denied", fmt.Sprintf("%s: %s", ErrSQLColumnDenied.Error(), normalizeIdent(col)))
+		}
+	}
 
 	result := SQLQueryOutput{
 		Columns: cols,
@@ -340,7 +372,7 @@ func (r *sqlRunner) scanRows(rows *sql.Rows, tables []string, rowLimit int) (SQL
 
 		rowMap := make(map[string]any, len(cols))
 		for i, col := range cols {
-			if r.redactor.IsColumnBlocked(tables, col) || r.redactor.IsSensitiveColumn(col) {
+			if r.isColumnRedacted(tables, col) || r.redactor.IsSensitiveColumn(col) {
 				rowMap[col] = RedactedPlaceholder
 				redactedSet[normalizeIdent(col)] = struct{}{}
 				continue
@@ -379,71 +411,13 @@ func (r *sqlRunner) scanRows(rows *sql.Rows, tables []string, rowLimit int) (SQL
 	return result, bytesOut, nil
 }
 
-func normalizeSQLCell(v any, maxCellBytes int) (any, bool) {
-	switch val := v.(type) {
-	case nil:
-		return nil, false
-	case []byte:
-		truncated := false
-		slice := val
-		if maxCellBytes > 0 && len(slice) > maxCellBytes {
-			slice = slice[:maxCellBytes]
-			truncated = true
-		}
-		if utf8.Valid(slice) {
-			if truncated {
-				return clampUTF8(string(slice), maxCellBytes) + cellTruncatedSuffix, true
-			}
-			return string(slice), false
-		}
-		encoded := "base64:" + base64.StdEncoding.EncodeToString(slice)
-		if truncated {
-			encoded += cellTruncatedSuffix
-		}
-		return encoded, truncated
-	case time.Time:
-		return val.UTC().Format(time.RFC3339Nano), false
-	default:
-		return val, false
-	}
+func (r *sqlRunner) isColumnDenied(tables []string, col string) bool {
+	return r.deniedRedactor != nil && r.deniedRedactor.IsColumnBlocked(tables, col)
 }
 
-// SanitizeDBError converts an arbitrary database driver error into a safe,
-// client-facing error message that never exposes DSNs, internal IPs, schema
-// details, or raw column values.
-func SanitizeDBError(err error) (code string, safeMessage string) {
-	if err == nil {
-		return "", ""
+func (r *sqlRunner) isColumnRedacted(tables []string, col string) bool {
+	if r.redactor != nil && r.redactor.IsColumnBlocked(tables, col) {
+		return true
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "db_timeout", "database query timed out"
-	}
-	if errors.Is(err, context.Canceled) {
-		return "db_canceled", "database query canceled"
-	}
-	lower := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(lower, "timeout") || strings.Contains(lower, "canceling statement") || strings.Contains(lower, "deadline"):
-		return "db_timeout", "database query timed out"
-	case strings.Contains(lower, "read-only") || strings.Contains(lower, "read only"):
-		return "db_readonly_denied", "database rejected non-read-only operation"
-	case strings.Contains(lower, "syntax") || strings.Contains(lower, "does not exist") || strings.Contains(lower, "unknown column") || strings.Contains(lower, "permission denied"):
-		return "db_query_rejected", "database query could not be executed"
-	default:
-		return "db_unavailable", "database query failed"
-	}
-}
-
-func mapDBToolError(ctx context.Context, err error) error {
-	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return newToolError(OutcomeErrorTimeout, "db_timeout", "database query timed out")
-	}
-	code, msg := SanitizeDBError(err)
-	outcome := OutcomeErrorExec
-	if code == "db_timeout" {
-		outcome = OutcomeErrorTimeout
-	} else if code == "db_readonly_denied" {
-		outcome = OutcomeDenySQLGuard
-	}
-	return newToolError(outcome, code, msg)
+	return r.policyRedactor != nil && r.policyRedactor.IsColumnBlocked(tables, col)
 }

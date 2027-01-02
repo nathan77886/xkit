@@ -13,7 +13,8 @@ Lightweight, zero-CGO, zero-third-party-dependency Model Context Protocol (MCP) 
   5. Per-principal `AllowedTools` RBAC.
   6. Mandatory structured auditing (`SlogAuditSink` / bounded `AsyncAuditSink` on `xasync.Runner`) using cancel-detached context.
 - **Typed Semantic Tools**: Generic `RegisterTool[In, Out]` with strict JSON decoding, optional `Validator`, deep recursive sensitive-key redaction (including nested structs, typed maps/slices, and `json.RawMessage`), and response size limits.
-- **Read-Only SQL Guard & Fenced Tools**: Dialect-aware SQL lexer, recursive-descent `FROM`/`JOIN`/`TABLE` parser with scoped CTE tracking, write/DDL/lock/function/schema/table guards, Postgres/MySQL `READ ONLY` transaction fencing with session verification, row/byte clamping, error sanitization, and optional policy-filtered `sql_list_tables` / `sql_describe_table` tools.
+- **Read-Only SQL Guard & Fenced Tools**: Dialect-aware SQL lexer, recursive-descent `FROM`/`JOIN`/`TABLE` parser with scoped CTE tracking, write/DDL/lock/function/schema/table guards, Postgres/MySQL `READ ONLY` transaction fencing with session verification, startup `VerifyDatabaseReadOnly` pool probe, row/byte clamping, error sanitization, and static `SchemaCatalog` zero-DB metadata tools (`sql_list_tables` / `sql_describe_table`).
+- **AST Catalog Generator (`xmcpgen` & `cmd/xmcpgen`)**: Pure-stdlib `go/ast` scanner for both hand-written GORM models and `gorm.io/gen` (`*.gen.go` + sidecar JSON policy) with compile-time/CI sensitive-column labeling gates and drift verification (`-check`).
 
 ## Quickstart
 

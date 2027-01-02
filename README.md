@@ -22,6 +22,7 @@ Lightweight, AI-native Go micro-kernel and modular plugin toolkit.
 | `xlog` | `log/slog` builder + single-line masked outbound HTTP/RPC call logger |
 | `xerr` / `xresp` / `xpage` | Structured errors, explicit `code=0` JSON envelope, `1..200` clamped pagination |
 | `xcrypto` / `xmoney` | Constant-time HMAC-SHA256, rotatable AES-256-GCM `KeyRing`, overflow-safe `int64` minor-unit math & BPS rounding |
+| `xnet/ipguard` | Zero-dependency trusted-proxy real client IP extraction (`TrustedSingleHeader` / right-to-left `X-Forwarded-For`), `/0`-free CIDR allowlist, and fail-closed HTTP `Guard` middleware |
 | `mq` | Provider-neutral `Broadcast` and bounded-delivery `Queue` contracts |
 | `archtest` / `cmd/archguard` | Pure-stdlib AST architectural linter with Ratchet JSON baselines |
 
@@ -37,7 +38,7 @@ Lightweight, AI-native Go micro-kernel and modular plugin toolkit.
 | `plugins/xhttp` | Pure `net/http` generic `Registry` with Go-struct OpenAPI 3.0.3 YAML/JSON export, fail-closed `GuardChain`, `xadmin` (HS256 JWT, RBAC, RFC 6238 TOTP, async batch audit writer) |
 | `plugins/xtg` | Constant-time Mini App `initData` & webhook secret verification, 64-byte budget `CallbackCodec` + `ValidateRoutes`, `EditInPlace`, hot-reloadable `BotPool` |
 | `plugins/xoss` | S3 / Cloudflare R2 / MinIO object storage wrapper (`Put`, `Get`, `Delete`, `PresignPut`, `PresignGet`) |
-| `plugins/xmcp` | Zero-dependency stateless MCP Streamable HTTP (`net/http`) server with trusted-proxy IP allowlist, SHA-256 API token auth, lease-owned rate/concurrency limiter, read-only SQL guard & fenced `*sql.DB` tools, automatic sensitive-column redaction, and structured audit sinks |
+| `plugins/xmcp` | Zero-dependency stateless MCP Streamable HTTP (`net/http`) server with trusted-proxy IP allowlist, SHA-256 API token auth, lease-owned rate/concurrency limiter, read-only SQL guard & fenced `*sql.DB` tools, static `SchemaCatalog` + `xmcpgen` AST catalog generator, startup read-only pool probe, automatic sensitive-column redaction, and structured audit sinks |
 
 ## Quickstart
 

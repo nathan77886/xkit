@@ -28,8 +28,10 @@ type SQLPolicy struct {
 	AllowedSchemas               []string
 	BlockedSchemas               []string
 	AllowedTables                []string
+	StrictAllowedTables          bool
 	BlockedTables                []string
 	BlockedColumns               map[string][]string
+	DeniedColumns                map[string][]string
 	RejectBlockedColumnReference bool
 	ExtraBlockedFunctions        []string
 }
@@ -87,10 +89,12 @@ func InspectReadOnlySQL(query string, policy SQLPolicy) (SQLInspection, error) {
 		return SQLInspection{}, err
 	}
 
-	refs, cteNames, err := parseQueryTables(tokens, policy)
+	parsed, err := parseQueryTables(tokens, policy)
 	if err != nil {
 		return SQLInspection{}, err
 	}
+	refs := parsed.refs
+	cteNames := parsed.cteNames
 	for _, ref := range refs {
 		if err := InspectTableAccess(ref.Schema, ref.Table, policy); err != nil {
 			return SQLInspection{}, err
@@ -107,8 +111,20 @@ func InspectReadOnlySQL(query string, policy SQLPolicy) (SQLInspection, error) {
 	}
 	slices.Sort(refNames)
 
+	if len(policy.DeniedColumns) > 0 {
+		if err := checkBlockedColumnRefs(tokens, refNames, policy.DeniedColumns); err != nil {
+			return SQLInspection{}, err
+		}
+		if err := checkCompositeRowRefs(tokens, parsed, policy.DeniedColumns); err != nil {
+			return SQLInspection{}, err
+		}
+	}
+
 	if policy.RejectBlockedColumnReference && len(policy.BlockedColumns) > 0 {
 		if err := checkBlockedColumnRefs(tokens, refNames, policy.BlockedColumns); err != nil {
+			return SQLInspection{}, err
+		}
+		if err := checkCompositeRowRefs(tokens, parsed, policy.BlockedColumns); err != nil {
 			return SQLInspection{}, err
 		}
 	}
@@ -163,7 +179,7 @@ func InspectTableAccess(schema, table string, policy SQLPolicy) error {
 		return fmt.Errorf("%w: %s", ErrSQLTableDenied, ref.Qualified)
 	}
 
-	if len(policy.AllowedTables) > 0 {
+	if policy.StrictAllowedTables || len(policy.AllowedTables) > 0 {
 		if !isTableInList(ref, effSchema, policy.AllowedTables) {
 			return fmt.Errorf("%w: %s not in allowlist", ErrSQLTableDenied, ref.Qualified)
 		}
@@ -271,7 +287,9 @@ func isBuiltinBlockedFunc(fn string) bool {
 		"col_description", "obj_description", "shobj_description",
 		"pg_get_viewdef", "pg_get_functiondef", "pg_get_triggerdef",
 		"pg_get_ruledef", "pg_get_constraintdef", "pg_get_indexdef",
-		"pg_get_userbyid":
+		"pg_get_userbyid",
+		"row_to_json", "to_json", "to_jsonb", "to_xml",
+		"xmlforest", "xmlelement", "record_out", "record_send", "hstore":
 		return true
 	}
 	if strings.HasPrefix(fn, "pg_") && strings.Contains(fn, "advisory") {

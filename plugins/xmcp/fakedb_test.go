@@ -18,6 +18,10 @@ type fakeDBState struct {
 	forbidSetTxInsideTx    bool
 	inTx                   bool
 	readOnlyResp           string
+	defaultReadOnlyResp    string
+	mysqlSessionRO         string
+	mysqlSuperRO           string
+	probeErr               error
 	queryDelay             time.Duration
 	queryErr               error
 	columns                []string
@@ -90,6 +94,38 @@ func (c *fakeConn) ExecContext(_ context.Context, query string, _ []driver.Named
 func (c *fakeConn) QueryContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.state.recordExec(query)
 	upper := strings.ToUpper(strings.TrimSpace(query))
+
+	if upper == "SHOW DEFAULT_TRANSACTION_READ_ONLY" {
+		if c.state.probeErr != nil {
+			return nil, c.state.probeErr
+		}
+		resp := c.state.defaultReadOnlyResp
+		if resp == "" {
+			resp = "on"
+		}
+		return &fakeRows{
+			cols: []string{"default_transaction_read_only"},
+			data: [][]driver.Value{{resp}},
+		}, nil
+	}
+
+	if upper == "SELECT @@SESSION.TRANSACTION_READ_ONLY, @@GLOBAL.SUPER_READ_ONLY" {
+		if c.state.probeErr != nil {
+			return nil, c.state.probeErr
+		}
+		sessRO := c.state.mysqlSessionRO
+		if sessRO == "" {
+			sessRO = "0"
+		}
+		superRO := c.state.mysqlSuperRO
+		if superRO == "" {
+			superRO = "0"
+		}
+		return &fakeRows{
+			cols: []string{"session_ro", "super_ro"},
+			data: [][]driver.Value{{sessRO, superRO}},
+		}, nil
+	}
 
 	if upper == "SHOW TRANSACTION_READ_ONLY" || upper == "SELECT @@TRANSACTION_READ_ONLY" {
 		resp := c.state.readOnlyResp

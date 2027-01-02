@@ -96,28 +96,34 @@ func consumeJoinKeywords(tokens []SQLToken, start, end int) (int, error) {
 	return 0, fmt.Errorf("%w: incomplete JOIN clause", ErrSQLUnsupportedSyntax)
 }
 
-func skipAliasWithColumns(tokens []SQLToken, start, end int) int {
+func parseAliasWithColumns(tokens []SQLToken, start, end int) (string, int, int) {
 	i := start
 	if i >= end {
-		return i
+		return "", -1, i
 	}
+	alias := ""
+	aliasIdx := -1
 	if tokens[i].Kind == tokWord && tokens[i].Upper == "AS" {
 		if i+1 < end && isIdentToken(tokens[i+1]) {
+			alias = strings.ToLower(tokens[i+1].Val)
+			aliasIdx = i + 1
 			i += 2
 		} else {
-			return start
+			return "", -1, start
 		}
 	} else if isIdentToken(tokens[i]) && !isAliasStopWord(tokens[i]) {
+		alias = strings.ToLower(tokens[i].Val)
+		aliasIdx = i
 		i++
 	} else {
-		return start
+		return "", -1, start
 	}
 	if i < end && tokens[i].Kind == tokLParen {
 		if closeIdx, ok := findMatchingRParen(tokens, i, end); ok {
 			i = closeIdx + 1
 		}
 	}
-	return i
+	return alias, aliasIdx, i
 }
 
 func skipMySQLIndexHint(tokens []SQLToken, start, end int) int {
@@ -256,6 +262,140 @@ func checkBlockedColumnRefs(tokens []SQLToken, tables []string, blocked map[stri
 		}
 		if r.IsColumnBlocked(tables, tok.Val) {
 			return fmt.Errorf("%w: %s", ErrSQLColumnDenied, strings.ToLower(tok.Val))
+		}
+	}
+	return nil
+}
+
+func checkCompositeRowRefs(tokens []SQLToken, parsed parsedQueryMeta, restricted map[string][]string) error {
+	protectedNames := collectProtectedRowAliases(parsed, restricted)
+	if len(protectedNames) == 0 {
+		return nil
+	}
+	for i, tok := range tokens {
+		if _, isDecl := parsed.declTokens[i]; isDecl {
+			continue
+		}
+		if tok.Kind != tokWord && tok.Kind != tokQuotedIdent {
+			continue
+		}
+		if i > 0 && tokens[i-1].Kind == tokDot {
+			continue
+		}
+		if i > 0 && tokens[i-1].Kind == tokWord && tokens[i-1].Upper == "AS" {
+			continue
+		}
+		if i+1 < len(tokens) && tokens[i+1].Kind == tokLParen {
+			continue
+		}
+		name := strings.ToLower(tok.Val)
+		if _, ok := protectedNames[name]; !ok {
+			continue
+		}
+		// Qualified column access like t.id is allowed (blocked column names
+		// are checked separately); bare row references like t, (t)::text,
+		// CAST(t AS text), or format('%s', t) are rejected.
+		if i+1 < len(tokens) && tokens[i+1].Kind == tokDot {
+			continue
+		}
+		return fmt.Errorf("%w: composite row reference %q is forbidden on protected table", ErrSQLColumnDenied, name)
+	}
+	return nil
+}
+
+func collectProtectedRowAliases(parsed parsedQueryMeta, restricted map[string][]string) map[string]struct{} {
+	if len(restricted) == 0 {
+		return nil
+	}
+	protected := make(map[string]struct{})
+	hasAnyProtected := false
+	for _, b := range parsed.bindings {
+		if !tableHasRestrictedColumns(b.ref, restricted) {
+			continue
+		}
+		hasAnyProtected = true
+		if b.alias != "" {
+			protected[b.alias] = struct{}{}
+		} else if b.ref.Table != "" {
+			protected[b.ref.Table] = struct{}{}
+		}
+	}
+	if hasAnyProtected {
+		for _, cte := range parsed.cteNames {
+			protected[cte] = struct{}{}
+		}
+		for _, alias := range parsed.derivedAliases {
+			protected[alias] = struct{}{}
+		}
+	}
+	return protected
+}
+
+func tableHasRestrictedColumns(ref TableRef, restricted map[string][]string) bool {
+	if cols := restricted["*"]; len(cols) > 0 {
+		return true
+	}
+	for tbl, cols := range restricted {
+		if len(cols) == 0 {
+			continue
+		}
+		nt := normalizeIdent(tbl)
+		if nt == ref.Table || nt == ref.Qualified {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *sqlTableParser) consumeTableSample(start, end int) (int, error) {
+	i := start + 1 // skip TABLESAMPLE
+	if i < end && isIdentToken(p.tokens[i]) {
+		i++
+	}
+	if i < end && p.tokens[i].Kind == tokLParen {
+		closeIdx, ok := findMatchingRParen(p.tokens, i, end)
+		if !ok {
+			return 0, ErrSQLUnsupportedSyntax
+		}
+		if err := p.scanExprSubqueries(i+1, closeIdx); err != nil {
+			return 0, err
+		}
+		i = closeIdx + 1
+	}
+	if i < end && p.tokens[i].Kind == tokWord && p.tokens[i].Upper == "REPEATABLE" {
+		i++
+		if i < end && p.tokens[i].Kind == tokLParen {
+			closeIdx, ok := findMatchingRParen(p.tokens, i, end)
+			if !ok {
+				return 0, ErrSQLUnsupportedSyntax
+			}
+			if err := p.scanExprSubqueries(i+1, closeIdx); err != nil {
+				return 0, err
+			}
+			i = closeIdx + 1
+		}
+	}
+	return i, nil
+}
+
+func (p *sqlTableParser) inspectParenGroup(start, end int) error {
+	if startsSubquery(p.tokens, start, end) {
+		return p.parseStatement(start, end)
+	}
+	return p.scanExprSubqueries(start, end)
+}
+
+func (p *sqlTableParser) scanExprSubqueries(start, end int) error {
+	for i := start; i < end; i++ {
+		if p.tokens[i].Kind == tokLParen {
+			closeIdx, ok := findMatchingRParen(p.tokens, i, end)
+			if !ok {
+				return ErrSQLUnsupportedSyntax
+			}
+			if err := p.inspectParenGroup(i+1, closeIdx); err != nil {
+				return err
+			}
+			i = closeIdx
 		}
 	}
 	return nil

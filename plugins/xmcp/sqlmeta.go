@@ -10,17 +10,21 @@ type SQLListTablesInput struct {
 	Schema string `json:"schema,omitempty"`
 }
 
-// TableMeta describes a single accessible table returned by sql_list_tables.
-type TableMeta struct {
-	Schema string `json:"schema"`
-	Table  string `json:"table"`
-	Type   string `json:"type"`
+// TableSummary describes a single accessible table returned by sql_list_tables.
+type TableSummary struct {
+	Schema         string   `json:"schema"`
+	Table          string   `json:"table"`
+	Type           string   `json:"type,omitempty"`
+	Description    string   `json:"description,omitempty"`
+	ColumnCount    int      `json:"column_count,omitempty"`
+	PrimaryKey     []string `json:"primary_key,omitempty"`
+	IndexedColumns []string `json:"indexed_columns,omitempty"`
 }
 
 // SQLListTablesOutput is the structured output of sql_list_tables.
 type SQLListTablesOutput struct {
-	Tables    []TableMeta `json:"tables"`
-	Truncated bool        `json:"truncated,omitempty"`
+	Tables    []TableSummary `json:"tables"`
+	Truncated bool           `json:"truncated,omitempty"`
 }
 
 // SQLDescribeTableInput is the input payload for sql_describe_table.
@@ -37,19 +41,27 @@ func (in SQLDescribeTableInput) Validate() error {
 	return nil
 }
 
-// ColumnMeta describes a column returned by sql_describe_table.
-type ColumnMeta struct {
-	Name      string `json:"name"`
-	DataType  string `json:"data_type"`
-	Nullable  bool   `json:"nullable"`
-	Sensitive bool   `json:"sensitive,omitempty"`
+// DescribedColumn describes a column returned by sql_describe_table.
+type DescribedColumn struct {
+	Name        string `json:"name"`
+	Type        string `json:"type,omitempty"`
+	DataType    string `json:"data_type,omitempty"`
+	Nullable    bool   `json:"nullable"`
+	PrimaryKey  bool   `json:"primary_key,omitempty"`
+	Indexed     bool   `json:"indexed,omitempty"`
+	Redacted    bool   `json:"redacted,omitempty"`
+	Sensitive   bool   `json:"sensitive,omitempty"`
+	Enum        string `json:"enum,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 
 // SQLDescribeTableOutput is the structured output of sql_describe_table.
 type SQLDescribeTableOutput struct {
-	Schema  string       `json:"schema"`
-	Table   string       `json:"table"`
-	Columns []ColumnMeta `json:"columns"`
+	Schema      string            `json:"schema"`
+	Table       string            `json:"table"`
+	Description string            `json:"description,omitempty"`
+	Columns     []DescribedColumn `json:"columns"`
+	Indexes     []IndexMeta       `json:"indexes,omitempty"`
 }
 
 func (r *sqlRunner) registerMetadataTools(srv *Server) error {
@@ -103,6 +115,15 @@ func (r *sqlRunner) handleListTables(ctx context.Context, in SQLListTablesInput)
 		}
 	}
 
+	if r.catalog != nil {
+		out, err := r.listTablesFromCatalog(schema)
+		if err != nil {
+			return SQLListTablesOutput{}, err
+		}
+		auditCollectorFrom(ctx).setResult(len(out.Tables), 0, out.Truncated, nil)
+		return out, nil
+	}
+
 	qctx, cancel := context.WithTimeout(ctx, r.defaultTimeout)
 	defer cancel()
 
@@ -119,7 +140,7 @@ func (r *sqlRunner) handleListTables(ctx context.Context, in SQLListTablesInput)
 	}
 	defer func() { _ = rows.Close() }()
 
-	tables := make([]TableMeta, 0)
+	tables := make([]TableSummary, 0)
 	truncated := false
 	for rows.Next() {
 		var tSchema, tName, tType string
@@ -133,7 +154,7 @@ func (r *sqlRunner) handleListTables(ctx context.Context, in SQLListTablesInput)
 			truncated = true
 			break
 		}
-		tables = append(tables, TableMeta{
+		tables = append(tables, TableSummary{
 			Schema: tSchema,
 			Table:  tName,
 			Type:   tType,
@@ -148,13 +169,19 @@ func (r *sqlRunner) handleListTables(ctx context.Context, in SQLListTablesInput)
 
 func (r *sqlRunner) handleDescribeTable(ctx context.Context, in SQLDescribeTableInput) (SQLDescribeTableOutput, error) {
 	schema := normalizeIdent(in.Schema)
+	table := normalizeIdent(in.Table)
+	if schema == "" {
+		if s, t, ok := strings.Cut(table, "."); ok && !strings.Contains(t, ".") {
+			schema = normalizeIdent(s)
+			table = normalizeIdent(t)
+		}
+	}
 	if schema == "" {
 		schema = normalizeIdent(r.policy.DefaultSchema)
 	}
-	table := normalizeIdent(in.Table)
 
 	if err := InspectTableAccess(schema, table, r.policy); err != nil {
-		return SQLDescribeTableOutput{}, newToolError(OutcomeDenySQLGuard, "table_denied", "table is blocked or disallowed by policy")
+		return SQLDescribeTableOutput{}, newToolError(OutcomeDenySQLGuard, "table_denied", "table not found or blocked by policy")
 	}
 	ref := makeTableRef(schema, table)
 	auditCollectorFrom(ctx).setSQL("DESCRIBE "+ref.Qualified, "", []string{ref.Qualified})
@@ -168,6 +195,16 @@ func (r *sqlRunner) handleDescribeTable(ctx context.Context, in SQLDescribeTable
 		}
 		if err := r.scopeGuard(ctx, p, insp); err != nil {
 			return SQLDescribeTableOutput{}, newToolError(OutcomeDenySQLGuard, "scope_guard_denied", "metadata query denied by scope policy")
+		}
+	}
+
+	if r.catalog != nil {
+		if out, redactedCols, found := r.describeTableFromCatalog(schema, table); found {
+			auditCollectorFrom(ctx).setResult(len(out.Columns), 0, false, redactedCols)
+			return out, nil
+		}
+		if !r.catalogFallback {
+			return SQLDescribeTableOutput{}, newToolError(OutcomeDenySQLGuard, "table_denied", "table not found or blocked by policy")
 		}
 	}
 
@@ -187,7 +224,7 @@ func (r *sqlRunner) handleDescribeTable(ctx context.Context, in SQLDescribeTable
 	}
 	defer func() { _ = rows.Close() }()
 
-	cols := make([]ColumnMeta, 0)
+	cols := make([]DescribedColumn, 0)
 	var redactedCols []string
 	resolvedSchema := schema
 	for rows.Next() {
@@ -203,7 +240,7 @@ func (r *sqlRunner) handleDescribeTable(ctx context.Context, in SQLDescribeTable
 		}
 		rowRef := makeTableRef(rowSchema, table)
 		tablesForCheck := []string{rowRef.Qualified}
-		if r.redactor.IsColumnBlocked(tablesForCheck, colName) {
+		if r.isColumnDenied(tablesForCheck, colName) || r.isColumnRedacted(tablesForCheck, colName) {
 			redactedCols = append(redactedCols, normalizeIdent(colName))
 			continue
 		}
@@ -211,10 +248,12 @@ func (r *sqlRunner) handleDescribeTable(ctx context.Context, in SQLDescribeTable
 		if sens {
 			redactedCols = append(redactedCols, normalizeIdent(colName))
 		}
-		cols = append(cols, ColumnMeta{
+		cols = append(cols, DescribedColumn{
 			Name:      colName,
+			Type:      dataType,
 			DataType:  dataType,
 			Nullable:  strings.EqualFold(isNullable, "YES"),
+			Redacted:  sens,
 			Sensitive: sens,
 		})
 	}
